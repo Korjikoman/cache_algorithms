@@ -4,10 +4,20 @@
 #include <stdlib.h>
 #include <string.h>
 
+/*
+ * Открытая адресация хранит все пары key/value прямо в массиве entries.
+ * Коллизии решаются линейным пробированием: если стартовый бакет занят другим
+ * ключом, поиск идет в следующий бакет по кругу.
+ */
 #define HASH_TABLE_MIN_CAPACITY 8
 #define HASH_TABLE_MAX_LOAD_NUMERATOR 7
 #define HASH_TABLE_MAX_LOAD_DENOMINATOR 10
 
+/*
+ * EMPTY означает, что цепочку поиска можно остановить.
+ * DELETED означает tombstone: раньше тут был элемент, поэтому поиск должен
+ * продолжаться, иначе ключи за tombstone станут недостижимыми.
+ */
 enum {
     HASH_SLOT_EMPTY = 0,
     HASH_SLOT_OCCUPIED = 1,
@@ -36,6 +46,10 @@ HashTable *hash_table_create(size_t capacity) {
         return NULL;
     }
 
+    /*
+     * Даже если пользователь запросил маленькую таблицу, оставляем минимум
+     * бакетов для нормальной работы линейного пробирования.
+     */
     table->capacity = normalize_capacity(capacity);
     table->size = 0;
     table->tombstones = 0;
@@ -85,6 +99,10 @@ static int hash_table_find_slot(const HashTable *table, int key, size_t *slot, i
         return HASH_TABLE_ERROR;
     }
 
+    /*
+     * Поиск начинается с хеша ключа и затем последовательно пробирует бакеты
+     * до первого EMPTY или найденного ключа.
+     */
     size_t start = hash_int_key(key) % table->capacity;
     size_t first_deleted = table->capacity;
 
@@ -103,6 +121,11 @@ static int hash_table_find_slot(const HashTable *table, int key, size_t *slot, i
                 first_deleted = index;
             }
         } else {
+            /*
+             * Первый EMPTY завершает поиск: если ключ не встретился до него,
+             * дальше в этой цепочке его быть не может. Для вставки лучше
+             * переиспользовать первый tombstone, если он был найден.
+             */
             *slot = first_deleted != table->capacity ? first_deleted : index;
             *found = 0;
             return HASH_TABLE_TRUE;
@@ -110,6 +133,10 @@ static int hash_table_find_slot(const HashTable *table, int key, size_t *slot, i
     }
 
     if (first_deleted != table->capacity) {
+        /*
+         * Таблица могла не иметь EMPTY-слотов, но иметь tombstone. Такой слот
+         * пригоден для вставки нового ключа.
+         */
         *slot = first_deleted;
         *found = 0;
         return HASH_TABLE_TRUE;
@@ -127,11 +154,17 @@ static int hash_table_place_without_resize(HashTable *table, int key, void *valu
     }
 
     if (found) {
+        /*
+         * Обновление value не меняет key, state, size и tombstones.
+         */
         table->entries[slot].value = value;
         return HASH_TABLE_UPDATED;
     }
 
     if (table->entries[slot].state == HASH_SLOT_DELETED) {
+        /*
+         * Tombstone перестает быть tombstone и снова становится занятым слотом.
+         */
         table->tombstones--;
     }
 
@@ -156,6 +189,11 @@ static int hash_table_rehash(HashTable *table, size_t new_capacity) {
         return HASH_TABLE_MALLOC_FAILED;
     }
 
+    /*
+     * Сначала переключаем таблицу на новый массив, затем переносим старые
+     * OCCUPIED-слоты обычной вставкой без resize. Значения value не копируются:
+     * это те же пользовательские указатели.
+     */
     table->entries = new_entries;
     table->capacity = new_capacity;
     table->size = 0;
@@ -165,6 +203,11 @@ static int hash_table_rehash(HashTable *table, size_t new_capacity) {
         if (old_entries[i].state == HASH_SLOT_OCCUPIED) {
             int result = hash_table_place_without_resize(table, old_entries[i].key, old_entries[i].value);
             if (result != HASH_TABLE_INSERTED) {
+                /*
+                 * Если перенос не удался, возвращаем таблицу к старому массиву.
+                 * Уже перенесенные value не освобождаем, потому что таблица ими
+                 * не владеет.
+                 */
                 free(new_entries);
                 table->entries = old_entries;
                 table->capacity = old_capacity;
@@ -212,10 +255,19 @@ int hash_table_put(HashTable *table, int key, void *value) {
     }
 
     if (found) {
+        /*
+         * Для существующего ключа расширение не требуется: количество занятых
+         * слотов не меняется.
+         */
         table->entries[slot].value = value;
         return HASH_TABLE_UPDATED;
     }
 
+    /*
+     * Для нового ключа сначала убеждаемся, что после вставки load factor
+     * останется допустимым. Рехеш может изменить slot, поэтому ниже вставка
+     * выполняется повторным поиском.
+     */
     result = hash_table_ensure_capacity(table);
     if (result != HASH_TABLE_TRUE) {
         return result;
@@ -237,6 +289,9 @@ int hash_table_get(const HashTable *table, int key, void **out_value) {
     }
 
     if (out_value != NULL) {
+        /*
+         * Возвращается тот же указатель, который был передан в hash_table_put.
+         */
         *out_value = table->entries[slot].value;
     }
     return HASH_TABLE_TRUE;
@@ -258,6 +313,10 @@ int hash_table_remove(HashTable *table, int key) {
         return HASH_TABLE_FALSE;
     }
 
+    /*
+     * Нельзя просто сделать слот EMPTY: это могло бы оборвать цепочку
+     * пробирования для ключей, вставленных после коллизии.
+     */
     table->entries[slot].key = 0;
     table->entries[slot].value = NULL;
     table->entries[slot].state = HASH_SLOT_DELETED;
@@ -271,6 +330,10 @@ void hash_table_clear(HashTable *table) {
         return;
     }
 
+    /*
+     * Зануление переводит все слоты в HASH_SLOT_EMPTY, потому что enum EMPTY=0.
+     * Значения value не освобождаются.
+     */
     memset(table->entries, 0, table->capacity * sizeof(*table->entries));
     table->size = 0;
     table->tombstones = 0;
@@ -283,4 +346,3 @@ size_t hash_table_size(const HashTable *table) {
 size_t hash_table_capacity(const HashTable *table) {
     return table == NULL ? 0 : table->capacity;
 }
-

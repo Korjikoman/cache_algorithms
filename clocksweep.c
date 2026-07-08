@@ -5,6 +5,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+/*
+ * Clock Sweep хранит страницы в массиве фиксированных frames.
+ *
+ * hand движется по массиву по кругу. При вытеснении frame с reference_bit=1
+ * получает второй шанс: бит сбрасывается, а hand идет дальше. Frame с
+ * reference_bit=0 становится жертвой.
+ */
 static ClockSweepFrame *clocksweep_find_frame(const ClockSweepCache *cache, int index);
 static size_t clocksweep_find_free_frame(const ClockSweepCache *cache);
 static size_t clocksweep_find_victim_frame(ClockSweepCache *cache);
@@ -14,6 +21,10 @@ ClockSweepCache *clocksweep_create(size_t capacity) {
     if (capacity == 0) {
         return NULL;
     }
+    /*
+     * Hash table создается размером capacity * 2 + 1.
+     * Проверка предотвращает переполнение size_t при вычислении размера.
+     */
     if (capacity > (SIZE_MAX - 1U) / 2U) {
         return NULL;
     }
@@ -23,6 +34,10 @@ ClockSweepCache *clocksweep_create(size_t capacity) {
         return NULL;
     }
     
+    /*
+     * calloc зануляет occupied/reference_bit. Значит все frames сразу считаются
+     * свободными и не требуют отдельной инициализации.
+     */
     cache->frames = (ClockSweepFrame *)calloc(capacity, sizeof(*cache->frames));
     if (cache->frames == NULL) {
         free(cache);
@@ -56,7 +71,10 @@ void clocksweep_destroy(ClockSweepCache *cache) {
     free(cache);
 }
 
-/* Берет frame из hash table, поэтому обычный поиск страницы не обходит массив. */
+/*
+ * Берет frame из hash table, поэтому обычный поиск страницы не обходит массив.
+ * Все значения в page_index являются ClockSweepFrame*.
+ */
 static ClockSweepFrame *clocksweep_find_frame(const ClockSweepCache *cache, int index) {
     void *value = NULL;
 
@@ -102,7 +120,11 @@ static size_t clocksweep_find_victim_frame(ClockSweepCache *cache) {
 
         if (frame->reference_bit == 0) {
             size_t victim = cache->hand;
-            /* После выбора жертвы hand переходит на следующий frame круга. */
+            /*
+             * После выбора жертвы hand переходит на следующий frame круга.
+             * Новая страница будет записана в victim, но следующий поиск
+             * начнется уже после него.
+             */
             cache->hand = (cache->hand + 1) % cache->capacity;
             return victim;
         }
@@ -113,7 +135,11 @@ static size_t clocksweep_find_victim_frame(ClockSweepCache *cache) {
     }
 }
 
-/* Общая запись страницы в frame: новая/обновленная страница всегда получает reference_bit=1. */
+/*
+ * Общая запись страницы в frame.
+ * Новая/обновленная страница всегда получает reference_bit=1, потому что сама
+ * запись считается обращением к странице.
+ */
 static void clocksweep_store_page(ClockSweepCache *cache, size_t position, const ClockSweepPage *page) {
     cache->frames[position].page = *page;
     cache->frames[position].reference_bit = 1;
@@ -127,6 +153,10 @@ int clocksweep_put(ClockSweepCache *cache, const ClockSweepPage *page) {
         return CLOCK_SWEEP_ERROR;
     }
 
+    /*
+     * Hit: страница уже есть в cache.
+     * Обновление данных считается обращением, поэтому reference_bit поднимается.
+     */
     ClockSweepFrame *existing_frame = clocksweep_find_frame(cache, page->index);
     if (existing_frame != NULL) {
         /*
@@ -140,6 +170,10 @@ int clocksweep_put(ClockSweepCache *cache, const ClockSweepPage *page) {
     }
 
     if (cache->size < cache->capacity) {
+        /*
+         * Есть свободные frames, значит вытеснение не нужно. Ищем свободную
+         * позицию от текущего hand, чтобы переиспользовать holes после remove().
+         */
         size_t free_frame = clocksweep_find_free_frame(cache);
         if (free_frame == cache->capacity) {
             return CLOCK_SWEEP_ERROR;
@@ -147,11 +181,19 @@ int clocksweep_put(ClockSweepCache *cache, const ClockSweepPage *page) {
 
         clocksweep_store_page(cache, free_frame, page);
         if (hash_table_put(cache->page_index, page->index, &cache->frames[free_frame]) != HASH_TABLE_INSERTED) {
+            /*
+             * Страница была записана во frame, но не попала в индекс. Откат
+             * освобождает frame, чтобы cache оставался согласованным.
+             */
             memset(&cache->frames[free_frame], 0, sizeof(cache->frames[free_frame]));
             return CLOCK_SWEEP_ERROR;
         }
 
         cache->size++;
+        /*
+         * После обычной вставки hand идет за вставленный frame. При следующем
+         * поиске свободного места или жертвы обход продолжится по кругу.
+         */
         cache->hand = (free_frame + 1) % cache->capacity;
         return CLOCK_SWEEP_INSERTED;
     }
@@ -162,10 +204,19 @@ int clocksweep_put(ClockSweepCache *cache, const ClockSweepPage *page) {
      */
     size_t position = clocksweep_find_victim_frame(cache);
     int victim_index = cache->frames[position].page.index;
+    /*
+     * Сначала добавляем новый ключ к выбранному frame. До записи страницы
+     * address frame уже правильный, но данные еще старые. Если put не удался,
+     * состояние cache не изменилось.
+     */
     if (hash_table_put(cache->page_index, page->index, &cache->frames[position]) != HASH_TABLE_INSERTED) {
         return CLOCK_SWEEP_ERROR;
     }
     if (hash_table_remove(cache->page_index, victim_index) != HASH_TABLE_REMOVED) {
+        /*
+         * Старый ключ не удалился, значит новый ключ нужно убрать из таблицы
+         * до перезаписи frame.
+         */
         (void)hash_table_remove(cache->page_index, page->index);
         return CLOCK_SWEEP_ERROR;
     }
@@ -192,6 +243,10 @@ int clocksweep_get(ClockSweepCache *cache, int index, ClockSweepPage *out_page) 
     if (out_page != NULL) {
         *out_page = frame->page;
     }
+    /*
+     * Успешное чтение дает странице второй шанс на будущем sweep.
+     * contains и reference_bit intentionally не меняют этот бит.
+     */
     frame->reference_bit = 1;
     return CLOCK_SWEEP_TRUE;
 }
@@ -210,11 +265,19 @@ int clocksweep_remove(ClockSweepCache *cache, int index) {
         return CLOCK_SWEEP_FALSE;
     }
 
+    /*
+     * frame получен из hash table и указывает внутрь массива frames.
+     * Разность указателей дает индекс освобождаемого frame.
+     */
     size_t position = (size_t)(frame - cache->frames);
     if (hash_table_remove(cache->page_index, index) != HASH_TABLE_REMOVED) {
         return CLOCK_SWEEP_ERROR;
     }
 
+    /*
+     * После удаления frame становится полностью свободным: occupied=0,
+     * reference_bit=0, данные страницы очищены.
+     */
     memset(&cache->frames[position], 0, sizeof(cache->frames[position]));
     cache->size--;
 
@@ -231,6 +294,10 @@ void clocksweep_clear(ClockSweepCache *cache) {
         return;
     }
 
+    /*
+     * Все frames становятся свободными. Hash table очищается отдельно, потому
+     * что она хранит внешний индекс page.index -> frame.
+     */
     memset(cache->frames, 0, cache->capacity * sizeof(*cache->frames));
     cache->size = 0;
     cache->hand = 0;
@@ -265,6 +332,9 @@ int clocksweep_reference_bit(const ClockSweepCache *cache, int index, int *out_r
         return CLOCK_SWEEP_FALSE;
     }
 
+    /*
+     * Диагностический accessor: читает бит без эффекта "обращения".
+     */
     *out_reference_bit = frame->reference_bit;
     return CLOCK_SWEEP_TRUE;
 }

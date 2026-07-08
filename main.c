@@ -5,7 +5,11 @@
 
 #include <stdio.h>
 
-
+/*
+ * Небольшая демонстрация,
+ * которая прогоняет похожие сценарии через каждый cache и печатает состояние
+ * после каждой операции.
+ */
 static Page make_lru_page(int index, int number) {
     Page page;
     page.index = index;
@@ -41,6 +45,10 @@ static void print_rule(const char *title) {
 static void print_lru_visual(const Memory_Unit *cache, const char *operation) {
     const Page *pages = lru_pages(cache);
 
+    /*
+     * lru_pages() возвращает snapshot в порядке MRU -> LRU, поэтому вывод
+     * напрямую показывает, какая страница будет вытеснена последней стрелкой.
+     */
     printf("%-18s | MRU ", operation);
     for (size_t i = 0; i < lru_size(cache); ++i) {
         printf("-> [p%d:%d] ", pages[i].index, pages[i].data.number);
@@ -51,6 +59,10 @@ static void print_lru_visual(const Memory_Unit *cache, const char *operation) {
 static void print_nfu_visual(const NFUCache *cache, const char *operation) {
     const NFUEntry *entries = nfu_entries(cache);
 
+    /*
+     * Порядок entries не задает жертву напрямую. Для NFU важны значения f:
+     * минимальная frequency будет выбрана при следующем вытеснении.
+     */
     printf("%-18s | ", operation);
     for (size_t i = 0; i < nfu_size(cache); ++i) {
         printf("[p%d:%d f=%zu] ",
@@ -64,6 +76,10 @@ static void print_nfu_visual(const NFUCache *cache, const char *operation) {
 static void print_clock_visual(const ClockSweepCache *cache, const char *operation) {
     const ClockSweepFrame *frames = clocksweep_frames(cache);
 
+    /*
+     * Для Clock Sweep показываем все frames, включая пустые. Это нужно, чтобы
+     * видеть позицию hand и reference_bit каждой занятой страницы.
+     */
     printf("%-18s | ", operation);
     for (size_t i = 0; i < clocksweep_capacity(cache); ++i) {
         const char *hand_marker = i == clocksweep_hand(cache) ? "H" : " ";
@@ -84,6 +100,10 @@ static void print_clock_visual(const ClockSweepCache *cache, const char *operati
 static void print_rr_visual(const RoundRobinCache *cache, const char *operation) {
     const RRPage *pages = rr_pages(cache);
 
+    /*
+     * Round Robin хранит только плотную часть массива [0, size). Маркер H
+     * показывает позицию следующего вытеснения.
+     */
     printf("%-18s | ", operation);
     for (size_t i = 0; i < rr_size(cache); ++i) {
         const char *hand_marker = i == rr_hand_position(cache) ? "H" : " ";
@@ -261,6 +281,10 @@ static void visualize_round_robin(void) {
 }
 
 int main(void) {
+    /*
+     * Каждый сценарий создает собственный cache, поэтому демонстрации
+     * независимы и не переносят состояние между алгоритмами.
+     */
     visualize_lru();
     visualize_nfu();
     visualize_clocksweep();

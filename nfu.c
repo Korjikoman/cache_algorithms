@@ -4,7 +4,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-
+/*
+ * NFU хранит страницы в плотном массиве entries.
+ *
+ * Быстрый путь get/update идет через hash table index -> NFUEntry*. Вытеснение
+ * требует линейного прохода по массиву, потому что нужно найти минимальный
+ * frequency и, при равенстве, минимальный age.
+ */
 static void nfu_bump_frequency(NFUEntry *entry);
 static size_t nfu_find_victim_position(const NFUCache *cache);
 
@@ -28,6 +34,10 @@ NFUCache *nfu_create(size_t capacity) {
         return NULL;
     }
 
+    /*
+     * Таблица хранит указатели на элементы entries. При переносе entry внутри
+     * массива эти указатели обязательно обновляются.
+     */
     cache->page_index = hash_table_create(capacity * 2U +1U);
     if (cache->page_index == NULL) {
         free(cache->entries);
@@ -60,6 +70,10 @@ static NFUEntry * nfu_find_entry(const NFUCache * cache, int index) {
         return NULL;
     }
 
+    /*
+     * Hash table generic и возвращает void*. В NFU все значения являются
+     * указателями на элементы массива cache->entries.
+     */
     if (hash_table_get(cache->page_index, index, &value) != HASH_TABLE_TRUE) {
         return NULL;
     }
@@ -101,6 +115,10 @@ int nfu_put(NFUCache *cache, const NFUPage *page) {
         return NFU_ERROR;
         }
 
+    /*
+     * Hit: страница уже находится в cache.
+     * Обновление данных считается использованием, поэтому frequency растет.
+     */
     NFUEntry *entry = nfu_find_entry(cache, page->index);
 
     if (entry != NULL) {
@@ -109,6 +127,11 @@ int nfu_put(NFUCache *cache, const NFUPage *page) {
         return NFU_UPDATED;
     }
 
+    /*
+     * Miss: новая страница стартует с frequency=1.
+     * age фиксирует порядок вставки и больше не меняется, даже если frequency
+     * позже увеличится через get/update.
+     */
     NFUEntry new_entry;
     new_entry.page = *page;
     new_entry.frequency = 1;
@@ -122,6 +145,10 @@ int nfu_put(NFUCache *cache, const NFUPage *page) {
         if (hash_table_put(cache->page_index,
                            page->index,
                            &cache->entries[position]) != HASH_TABLE_INSERTED) {
+            /*
+             * size еще не увеличен, поэтому запись логически не стала частью
+             * cache. Очищаем ячейку и возвращаем ошибку.
+             */
             memset(&cache->entries[position], 0, sizeof(*cache->entries));
             return NFU_ERROR;
                            }
@@ -130,6 +157,11 @@ int nfu_put(NFUCache *cache, const NFUPage *page) {
         return NFU_INSERTED;
     }
 
+    /*
+     * Cache заполнен: выбираем жертву по правилу NFU.
+     * После удаления старого ключа позиция массива переиспользуется под новую
+     * страницу, поэтому size не меняется.
+     */
     size_t victim_position = nfu_find_victim_position(cache);
     int victim_index = cache->entries[victim_position].page.index;
 
@@ -142,6 +174,11 @@ int nfu_put(NFUCache *cache, const NFUPage *page) {
     if (hash_table_put(cache->page_index,
                        page->index,
                        &cache->entries[victim_position]) != HASH_TABLE_INSERTED) {
+        /*
+         * На этом пути старая запись уже вытеснена из hash table.
+         * Обнуляем frame-позицию, чтобы не оставлять страницу, которую нельзя
+         * найти по индексу. Функция сообщает об ошибке вызывающему коду.
+         */
         memset(&cache->entries[victim_position], 0, sizeof(*cache->entries));
         return NFU_ERROR;
                        }
@@ -167,6 +204,10 @@ int nfu_get(NFUCache *cache, int index, NFUPage *out_page) {
     if (out_page != NULL) {
         *out_page =  entry->page;
     }
+    /*
+     * Успешное чтение является обращением к странице, поэтому NFU увеличивает
+     * frequency. contains/frequency такого эффекта не имеют.
+     */
     nfu_bump_frequency(entry);
     return NFU_TRUE;
 }
@@ -184,14 +225,27 @@ int nfu_remove(NFUCache *cache, int index) {
         return NFU_FALSE;
     }
 
+    /*
+     * entry указывает внутрь массива entries. Разность указателей дает позицию
+     * удаляемого элемента в плотной части [0, size).
+     */
     size_t position = (size_t)(entry - cache->entries);
     size_t last = cache->size - 1;
 
+    /*
+     * Сначала удаляем ключ удаляемой страницы. Если это не удалось, массив
+     * остается нетронутым и указатели в hash table не становятся висячими.
+     */
     if (hash_table_remove(cache->page_index, index) != HASH_TABLE_REMOVED) {
         return NFU_ERROR;
     }
 
     if (position != last) {
+        /*
+         * Для O(1) удаления переносим последнюю запись на освободившуюся
+         * позицию. Порядок entries не используется алгоритмом, поэтому такая
+         * перестановка не меняет NFU-семантику.
+         */
         cache->entries[position] = cache->entries[last];
 
         /*
@@ -206,6 +260,7 @@ int nfu_remove(NFUCache *cache, int index) {
     }
 
     cache->size--;
+    /* Очищаем ячейку за пределами [0, size), чтобы отладочный вывод был чистым. */
     memset(&cache->entries[cache->size], 0, sizeof(*cache->entries));
 
     return NFU_TRUE;
@@ -215,6 +270,10 @@ void nfu_clear(NFUCache *cache) {
         return;
     }
 
+    /*
+     * clear не освобождает массив entries. Он только сбрасывает содержимое,
+     * счетчик вставок и внешний индекс.
+     */
     memset(cache->entries, 0, cache->capacity * sizeof(*cache->entries));
     cache->size = 0;
     cache->next_age = 0;
@@ -245,6 +304,10 @@ int nfu_frequency(const NFUCache *cache, int index, size_t *out_frequency) {
         return NFU_FALSE;
     }
 
+    /*
+     * Чтение frequency нужно для тестов и диагностики. Оно не считается
+     * обращением к странице и не вызывает nfu_bump_frequency().
+     */
     *out_frequency = entry->frequency;
     return NFU_TRUE;
 }

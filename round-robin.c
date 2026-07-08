@@ -8,11 +8,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+/*
+ * Round Robin cache использует самый простой порядок вытеснения:
+ * есть массив страниц и указатель hand. Когда cache заполнен, новая страница
+ * заменяет элемент pages[hand], после чего hand сдвигается на следующую
+ * позицию по кругу.
+ *
+ * В отличие от LRU и NFU, успешные get/update не влияют на будущую жертву.
+ */
 struct RoundRobinCache {
-    RRPage *pages;
-    size_t capacity;
-    size_t size;
-    size_t hand;
+    RRPage *pages;  /* Плотный массив: валидны элементы [0, size). */
+    size_t capacity; /* Максимальное число страниц. */
+    size_t size;     /* Количество занятых элементов в pages. */
+    size_t hand;     /* Позиция, которая будет вытеснена следующей. */
 
     /*
      * key   = RRPage.index
@@ -27,6 +35,10 @@ static RRPage *rr_find_page(const RoundRobinCache *cache, int index);
 static size_t rr_page_position(const RoundRobinCache *cache, const RRPage *page_ptr);
 static size_t rr_next_hand(const RoundRobinCache *cache);
 
+/*
+ * Быстрый поиск страницы по index.
+ * Hash table возвращает указатель прямо на элемент массива cache->pages.
+ */
 static RRPage *rr_find_page(const RoundRobinCache *cache, int index) {
     void *value = NULL;
 
@@ -41,10 +53,15 @@ static RRPage *rr_find_page(const RoundRobinCache *cache, int index) {
     return (RRPage *)value;
 }
 
+/*
+ * Переводит указатель на элемент pages обратно в индекс массива.
+ * Вызывается только для указателей, полученных из rr_find_page().
+ */
 static size_t rr_page_position(const RoundRobinCache *cache, const RRPage *page_ptr) {
     return (size_t)(page_ptr - cache->pages);
 }
 
+/* Следующая позиция hand с учетом кольцевого массива. */
 static size_t rr_next_hand(const RoundRobinCache *cache) {
     return (cache->hand + 1U) % cache->capacity;
 }
@@ -54,6 +71,10 @@ RoundRobinCache *rr_create(size_t capacity) {
         return NULL;
     }
 
+    /*
+     * Hash table создается размером capacity * 2 + 1, поэтому заранее
+     * проверяем, что вычисление не переполнит size_t.
+     */
     if (capacity > (SIZE_MAX - 1U) / 2U) {
         return NULL;
     }
@@ -105,10 +126,10 @@ int rr_put(RoundRobinCache *cache, const RRPage *page) {
     }
 
     /*
-     * Сценарий 1:
-     * Страница уже есть в cache.
-     * Просто обновляем данные.
+     * Сценарий 1: страница уже есть в cache.
      *
+     * Просто обновляем данные на месте. Указатель в hash table остается
+     * корректным, потому что адрес элемента массива не меняется.
      * Round Robin не меняет hand при обновлении.
      */
     RRPage *existing_page = rr_find_page(cache, page->index);
@@ -118,9 +139,11 @@ int rr_put(RoundRobinCache *cache, const RRPage *page) {
     }
 
     /*
-     * Сценарий 2:
-     * В cache ещё есть свободное место.
-     * Кладём страницу в конец заполненной части массива.
+     * Сценарий 2: в cache еще есть свободное место.
+     *
+     * Кладем страницу в конец заполненной части массива. Пока size < capacity,
+     * hand не двигается: вытеснений еще не было, и первая жертва останется
+     * на позиции 0.
      */
     if (cache->size < cache->capacity) {
         size_t position = cache->size;
@@ -132,6 +155,10 @@ int rr_put(RoundRobinCache *cache, const RRPage *page) {
                                         &cache->pages[position]);
 
         if (put_result != HASH_TABLE_INSERTED) {
+            /*
+             * Страница уже записана в массив, но логически еще не добавлена:
+             * size не увеличен. Поэтому достаточно очистить эту ячейку.
+             */
             memset(&cache->pages[position], 0, sizeof(*cache->pages));
             return RR_ERROR;
         }
@@ -141,18 +168,20 @@ int rr_put(RoundRobinCache *cache, const RRPage *page) {
     }
 
     /*
-     * Сценарий 3:
-     * Cache заполнен.
-     * Вытесняем страницу на позиции hand.
+     * Сценарий 3: cache заполнен.
+     *
+     * Вытесняем страницу на позиции hand. Адрес этой ячейки не меняется, поэтому
+     * новый ключ можно привязать к тому же &cache->pages[position].
      */
     size_t position = cache->hand;
     int victim_index = cache->pages[position].index;
 
     /*
      * Сначала добавляем новый index в hash table.
-     * Состояние массива ещё не меняем.
+     * Состояние массива еще не меняем.
      *
-     * Если вставка не удалась — cache остаётся прежним.
+     * Если вставка не удалась, cache остается прежним: старый victim_index все
+     * еще указывает на старую страницу в массиве.
      */
     int put_result = hash_table_put(cache->page_index,
                                     page->index,
@@ -168,6 +197,10 @@ int rr_put(RoundRobinCache *cache, const RRPage *page) {
      */
     int remove_result = hash_table_remove(cache->page_index, victim_index);
     if (remove_result != HASH_TABLE_REMOVED) {
+        /*
+         * Не удалось удалить старый ключ. Убираем новый ключ, чтобы таблица
+         * снова соответствовала массиву до изменения pages[position].
+         */
         (void)hash_table_remove(cache->page_index, page->index);
         return RR_ERROR;
     }
@@ -199,6 +232,7 @@ int rr_get(const RoundRobinCache *cache, int index, RRPage *out_page) {
 
     /*
      * В Round Robin get не меняет порядок и не двигает hand.
+     * Это намеренно: алгоритм вытесняет по кругу, не по статистике обращений.
      */
     return RR_TRUE;
 }
@@ -228,7 +262,8 @@ int rr_remove(RoundRobinCache *cache, int index) {
     /*
      * Чтобы удаление было O(1), не делаем memmove.
      * Если удаляем не последний элемент, переносим последний элемент
-     * на место удаляемого.
+     * на место удаляемого. Порядок массива для Round Robin не является
+     * историей обращений, поэтому такая перестановка допустима.
      */
     if (position != last) {
         RRPage moved_page = cache->pages[last];
@@ -245,6 +280,11 @@ int rr_remove(RoundRobinCache *cache, int index) {
             return RR_ERROR;
         }
 
+        /*
+         * После успешного обновления moved_page в таблице удаляем ключ
+         * удаляемой страницы. Если remove сломался, возвращаем указатель
+         * moved_page на старое место, чтобы не ухудшать согласованность.
+         */
         int remove_result = hash_table_remove(cache->page_index, index);
         if (remove_result != HASH_TABLE_REMOVED) {
             (void)hash_table_put(cache->page_index,
@@ -258,6 +298,9 @@ int rr_remove(RoundRobinCache *cache, int index) {
         /*
          * Если hand указывал на последний элемент, а этот элемент переехал,
          * нужно перенести hand на новую позицию этого элемента.
+         *
+         * Если hand указывал на удаляемую position, он остается на position:
+         * следующей жертвой станет страница, которая туда переехала.
          */
         if (old_hand == last) {
             cache->hand = position;
@@ -270,8 +313,16 @@ int rr_remove(RoundRobinCache *cache, int index) {
     }
 
     cache->size--;
+    /*
+     * Последняя ячейка больше не входит в диапазон [0, size), но очищаем ее,
+     * чтобы печать и отладчик не показывали устаревшие данные.
+     */
     memset(&cache->pages[cache->size], 0, sizeof(*cache->pages));
 
+    /*
+     * После удаления hand всегда должен ссылаться либо на валидный элемент
+     * плотной части массива, либо на 0 при пустом cache.
+     */
     if (cache->size == 0) {
         cache->hand = 0;
     } else if (cache->hand >= cache->size) {
@@ -286,6 +337,10 @@ void rr_clear(RoundRobinCache *cache) {
         return;
     }
 
+    /*
+     * Массив страниц принадлежит cache, поэтому clear просто зануляет
+     * существующее хранилище и очищает внешний индекс.
+     */
     memset(cache->pages, 0, cache->capacity * sizeof(*cache->pages));
     cache->size = 0;
     cache->hand = 0;

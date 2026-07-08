@@ -7,6 +7,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+/*
+ * Внутреннее устройство LRU:
+ *   - hash table дает O(1) средний поиск Page.index -> LRUNode*;
+ *   - двусвязный список хранит точный порядок использования.
+ *
+ * Важно поддерживать обе структуры синхронно. Если узел есть в списке, его
+ * index должен быть в page_index. Если ключа нет в page_index, соответствующий
+ * узел не должен оставаться достижимым из списка.
+ */
 typedef struct HashTable HashTable;
 typedef struct LRUNode LRUNode;
 
@@ -37,6 +46,10 @@ Memory_Unit *lru_create(size_t capacity) {
     if (capacity == 0) {
         return NULL;
     }
+    /*
+     * Ниже создается hash table размера capacity * 2 + 1.
+     * Проверка защищает вычисление от переполнения size_t.
+     */
     if (capacity > (SIZE_MAX - 1U) / 2U) {
         return NULL;
     }
@@ -48,9 +61,9 @@ Memory_Unit *lru_create(size_t capacity) {
 
 
     /*
-     * Таблица хранит index -> LRUNode*. Емкость берем с запасом, чтобы даже
-     * при полной LRU cache временная вставка новой страницы редко требовала
-     * расширения.
+     * Таблица хранит index -> LRUNode*. Емкость берем с запасом, чтобы при
+     * полной LRU cache вставка нового ключа перед вытеснением старого редко
+     * требовала расширения таблицы.
      */
     mem->page_index = hash_table_create(capacity * 2U + 1U);
     if (mem->page_index == NULL) {
@@ -58,6 +71,10 @@ Memory_Unit *lru_create(size_t capacity) {
         return NULL;
     }
 
+    /*
+     * snapshot не участвует в алгоритме вытеснения. Он нужен для функций
+     * lru_pages()/тестов, где удобнее читать порядок страниц как массив.
+     */
     mem->snapshot = (Page *)calloc(capacity, sizeof(*mem->snapshot));
     if (mem->snapshot == NULL) {
         hash_table_destroy(mem->page_index);
@@ -95,7 +112,12 @@ static LRUNode *lru_node_create(const Page *page) {
     return node;
 }
 
-/* Ставит node в голову списка: node становится MRU-страницей. */
+/*
+ * Ставит node в голову списка: node становится MRU-страницей.
+ *
+ * Функция предполагает, что node уже не находится в списке. Если список был
+ * пуст, этот же узел становится и head, и tail.
+ */
 static void lru_attach_front(Memory_Unit *mem, LRUNode *node) {
     node->prev = NULL;
     node->next = mem->head;
@@ -109,7 +131,12 @@ static void lru_attach_front(Memory_Unit *mem, LRUNode *node) {
     mem->head = node;
 }
 
-/* Убирает node из списка, не освобождая память под сам узел. */
+/*
+ * Убирает node из списка, не освобождая память под сам узел.
+ *
+ * Это позволяет использовать одну и ту же функцию для перемещения узла в MRU
+ * и для окончательного удаления/вытеснения.
+ */
 static void lru_detach(Memory_Unit *mem, LRUNode *node) {
     if (node->prev != NULL) {
         node->prev->next = node->next;
@@ -128,6 +155,10 @@ static void lru_detach(Memory_Unit *mem, LRUNode *node) {
 }
 
 static void lru_move_node_to_front(Memory_Unit *mem, LRUNode *node) {
+    /*
+     * Если узел уже MRU, порядок не меняется. Это частый путь для повторных
+     * get/put самой свежей страницы.
+     */
     if (node == mem->head) {
         return;
     }
@@ -144,6 +175,10 @@ static LRUNode *lru_find_node(const Memory_Unit *mem, int index) {
         return NULL;
     }
 
+    /*
+     * Hash table возвращает void*, потому что она generic.
+     * В LRU все значения являются LRUNode*.
+     */
     if (hash_table_get(mem->page_index, index, &value) != HASH_TABLE_TRUE) {
         return NULL;
     }
@@ -156,6 +191,10 @@ int lru_put(Memory_Unit *mem, const Page *page) {
         return LRU_ERROR;
     }
 
+    /*
+     * Сначала обрабатываем hit. В этом случае размер cache не меняется,
+     * вытеснение не требуется, а обновленная страница становится MRU.
+     */
     LRUNode *node = lru_find_node(mem, page->index);
     if (node != NULL) {
         /*
@@ -167,6 +206,10 @@ int lru_put(Memory_Unit *mem, const Page *page) {
         return LRU_UPDATED;
     }
 
+    /*
+     * Miss: создаем новый узел отдельно от структур cache. До успешной записи
+     * в hash table состояние cache остается прежним.
+     */
     node = lru_node_create(page);
     if (node == NULL) {
         return LRU_ERROR;
@@ -185,6 +228,10 @@ int lru_put(Memory_Unit *mem, const Page *page) {
     if (mem->size == mem->capacity) {
         LRUNode *victim = mem->tail;
         if (victim == NULL) {
+            /*
+             * size == capacity при пустом списке означает поврежденное
+             * внутреннее состояние. Откатываем уже добавленный ключ.
+             */
             hash_table_remove(mem->page_index, page->index);
             free(node);
             return LRU_ERROR;
@@ -196,6 +243,11 @@ int lru_put(Memory_Unit *mem, const Page *page) {
         lru_detach(mem, victim);
         int remove_result = hash_table_remove(mem->page_index, victim->page.index);
         if (remove_result != HASH_TABLE_REMOVED) {
+            /*
+             * Если старый ключ не удалось удалить, новый ключ тоже убирается
+             * из таблицы, чтобы не оставить page_index указывающим на node,
+             * которого нет в списке.
+             */
             hash_table_remove(mem->page_index, page->index);
             free(node);
             return LRU_ERROR;
@@ -229,6 +281,10 @@ int lru_get(Memory_Unit *mem, int index, Page *out_page) {
     if (out_page != NULL) {
         *out_page = node->page;
     }
+    /*
+     * Для LRU успешное чтение является использованием страницы, поэтому
+     * найденный узел становится MRU.
+     */
     lru_move_node_to_front(mem, node);
     return LRU_TRUE;
 }
@@ -247,6 +303,10 @@ int lru_remove(Memory_Unit *mem, int index) {
         return LRU_FALSE;
     }
 
+    /*
+     * Сначала удаляем ключ из hash table. Если это не удалось, список лучше
+     * не трогать: иначе в таблице останется указатель на освобожденный узел.
+     */
     int remove_result = hash_table_remove(mem->page_index, index);
     if (remove_result != HASH_TABLE_REMOVED) {
         return LRU_ERROR;
@@ -262,6 +322,10 @@ void lru_clear(Memory_Unit *mem) {
         return;
     }
 
+    /*
+     * Узлы выделялись по одному через malloc, поэтому очищаем список линейным
+     * проходом от head к tail.
+     */
     LRUNode *node = mem->head;
     while (node != NULL) {
         LRUNode *next = node->next;
@@ -295,6 +359,9 @@ const Page *lru_pages(const Memory_Unit *mem) {
     /*
      * Основное хранилище LRU - список, а не массив. Для удобного вывода
      * собираем актуальный порядок страниц в заранее выделенный snapshot.
+     *
+     * Функция логически const, но snapshot хранится внутри Memory_Unit и
+     * обновляется при каждом вызове. Поэтому нужен локальный cast.
      */
     Memory_Unit *mutable_mem = (Memory_Unit *)mem;
     (void)lru_copy_pages(mem, mutable_mem->snapshot, mem->capacity);
@@ -330,6 +397,10 @@ size_t lru_copy_pages(const Memory_Unit *mem, Page *out_pages, size_t max_count)
     }
     size_t copied = 0;
 
+    /*
+     * Копирование идет в том же порядке, в котором работает алгоритм:
+     * сначала MRU, затем все более старые страницы до LRU.
+     */
     for (LRUNode * node = mem->head; node != NULL && copied < max_count ;node = node->next) {
         out_pages[copied] = node->page;
         copied++;

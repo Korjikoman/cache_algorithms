@@ -4,6 +4,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+/*
+ * Set реализован отдельной таблицей для строк.
+ *
+ * В отличие от helpers/hash_table, здесь каждый бакет хранит указатель на
+ * SetEntry, а Set владеет копией строки. Удаление не использует tombstone:
+ * после освобождения бакета кластер пробирования перестраивается вручную.
+ */
 #define SET_MIN_CAPACITY 8
 
 static size_t normalize_capacity(size_t capacity);
@@ -31,6 +38,10 @@ Set *set_create(size_t capacity) {
         return NULL;
     }
 
+    /*
+     * Нормализованная capacity гарантирует, что хеширование по модулю
+     * capacity всегда корректно и есть место для первых вставок.
+     */
     new_set->capacity = normalize_capacity(capacity);
     new_set->size = 0;
 
@@ -53,6 +64,10 @@ int set_add_str(Set *set, const char *value) {
         return SET_FALSE;
     }
 
+    /*
+     * Внутренние функции работают с парой pointer+len. Это позволяет
+     * set_remove() принимать строки без обязательного завершающего '\0'.
+     */
     size_t len = strlen(value);
     uint64_t hash = hashFunc(value, len);
     return set_add_raw(set, value, len, hash);
@@ -70,17 +85,29 @@ static int set_find_slot(const Set *set, const void *value, size_t len, uint64_t
         return SET_FALSE;
     }
 
+    /*
+     * Стартовый бакет задается хешем. При коллизии идем вперед по кругу,
+     * пока не найдем такую же строку или первый свободный бакет.
+     */
     size_t current = (size_t)(hash % set->capacity);
 
     for (size_t probes = 0; probes < set->capacity; ++probes) {
         SetEntry *entry = set->members[current];
 
         if (entry == NULL) {
+            /*
+             * NULL завершает цепочку поиска: если строка не встретилась раньше,
+             * ее нет в множестве. Этот же бакет подходит для вставки.
+             */
             *index = current;
             return SET_FALSE;
         }
 
         if (entry->hash == hash && entry->len == len && memcmp(entry->value, value, len) == 0) {
+            /*
+             * Сначала сравниваем hash и len как быстрый фильтр, затем байты
+             * строки. Хеш-коллизии возможны, поэтому memcmp обязателен.
+             */
             *index = current;
             return SET_TRUE;
         }
@@ -95,6 +122,10 @@ int __get_index(Set *set, const void *value, size_t len, uint64_t hash, uint64_t
     size_t local_index = 0;
     int result = set_find_slot(set, value, len, hash, &local_index);
 
+    /*
+     * Обертка сохраняет старую сигнатуру с uint64_t*, но внутри set_find_slot
+     * использует size_t, потому что это естественный тип индекса массива.
+     */
     if (index != NULL) {
         *index = (uint64_t)local_index;
     }
@@ -127,6 +158,10 @@ static int set_rehash(Set *set, size_t new_capacity) {
     size_t old_capacity = set->capacity;
     size_t old_size = set->size;
 
+    /*
+     * Рехеширование переносит сами SetEntry*, а не копирует строки.
+     * Владение строками остается у тех же entry.
+     */
     SetEntry **new_members = (SetEntry **)calloc(new_capacity, sizeof(*new_members));
     if (new_members == NULL) {
         return SET_MALLOC_FAILED;
@@ -140,6 +175,10 @@ static int set_rehash(Set *set, size_t new_capacity) {
         if (old_members[i] != NULL) {
             int placed = set_place_existing(set, old_members[i]);
             if (placed != SET_TRUE) {
+                /*
+                 * При ошибке возвращаем старую таблицу. Entry не освобождаем:
+                 * они по-прежнему принадлежат Set и остаются в old_members.
+                 */
                 free(new_members);
                 set->members = old_members;
                 set->capacity = old_capacity;
@@ -162,6 +201,10 @@ static int set_ensure_capacity_for_insert(Set *set) {
         return set_rehash(set, SET_MIN_CAPACITY);
     }
 
+    /*
+     * Учитываем будущую вставку. При высокой заполненности линейное
+     * пробирование резко дорожает, поэтому таблица расширяется заранее.
+     */
     double fullness_after_insert = (double)(set->size + 1) / (double)set->capacity;
     if (fullness_after_insert <= MAX_FULLNESS_RATIO) {
         return SET_TRUE;
@@ -190,6 +233,10 @@ static int set_assign_node(Set *set, const void *value, size_t len, uint64_t has
     if (len > 0) {
         memcpy(entry->value, value, len);
     }
+    /*
+     * calloc уже поставил завершающий '\0'. Это не нужно для сравнения, но
+     * удобно для вывода и отладки строк как обычных C-строк.
+     */
     entry->hash = hash;
     entry->len = len;
 
@@ -216,6 +263,10 @@ static int set_add_raw(Set *set, const void *value, size_t len, uint64_t hash) {
         return result;
     }
 
+    /*
+     * Расширение может изменить capacity и стартовый бакет, поэтому индекс,
+     * найденный до ensure_capacity, нельзя использовать после рехеша.
+     */
     result = set_ensure_capacity_for_insert(set);
     if (result != SET_TRUE) {
         return result;
@@ -244,6 +295,9 @@ static void set_free_index(Set *set, size_t index) {
         return;
     }
 
+    /*
+     * Set владеет строкой и самой SetEntry, поэтому освобождает оба объекта.
+     */
     free(set->members[index]->value);
     free(set->members[index]);
     set->members[index] = NULL;
@@ -261,6 +315,11 @@ static void set_repair_cluster_after_remove(Set *set, size_t empty_index) {
         SetEntry *entry = set->members[index];
         set->members[index] = NULL;
         set->size--;
+        /*
+         * Элемент временно вынимается и вставляется заново. Это может сместить
+         * его ближе к идеальному бакету и восстанавливает корректный поиск для
+         * всех элементов после удаленной позиции.
+         */
         (void)set_place_existing(set, entry);
         index = (index + 1) % set->capacity;
     }
@@ -326,6 +385,11 @@ int set_remove(Set *set, const char *value, size_t len) {
         return SET_FALSE;
     }
 
+    /*
+     * После освобождения бакета в цепочке пробирования появляется разрыв.
+     * set_repair_cluster_after_remove() закрывает его перестановкой следующих
+     * элементов до первого NULL.
+     */
     set_free_index(set, index);
     set->size--;
     set_repair_cluster_after_remove(set, index);
@@ -349,6 +413,10 @@ int set_clear(Set *set) {
         return SET_FALSE;
     }
 
+    /*
+     * clear проходит по всем бакетам, потому что элементы распределены по
+     * таблице хешированием и не лежат компактно.
+     */
     for (size_t i = 0; i < set->capacity; ++i) {
         set_free_index(set, i);
     }
@@ -358,6 +426,10 @@ int set_clear(Set *set) {
 }
 
 static int set_add_entry_copy(Set *res, const SetEntry *entry) {
+    /*
+     * Операции union/intersection/difference создают независимое множество.
+     * Поэтому строка копируется через set_add_raw(), а не переносится entry.
+     */
     int result = set_add_raw(res, entry->value, entry->len, entry->hash);
     return result == SET_ALREADY_PRESENT ? SET_TRUE : result;
 }
@@ -370,6 +442,10 @@ int set_union(Set *res, Set *a, Set *b) {
         return SET_OCCUPIED_ERROR;
     }
 
+    /*
+     * Обходим физические бакеты, потому что Set не хранит отдельный компактный
+     * список элементов.
+     */
     for (size_t i = 0; i < a->capacity; ++i) {
         if (a->members[i] != NULL) {
             int result = set_add_entry_copy(res, a->members[i]);
@@ -396,6 +472,10 @@ bool __set_members_equals(const SetEntry *a, const SetEntry *b) {
         return false;
     }
 
+    /*
+     * Хеш и длина ускоряют отрицательный результат, но окончательное равенство
+     * подтверждается сравнением байтов.
+     */
     return a->hash == b->hash && a->len == b->len && memcmp(a->value, b->value, a->len) == 0;
 }
 
@@ -477,6 +557,9 @@ int set_is_subset(const Set *a, const Set *b) {
         return SET_FALSE;
     }
 
+    /*
+     * a является подмножеством b только если каждый элемент a найден в b.
+     */
     for (size_t i = 0; i < a->capacity; ++i) {
         if (a->members[i] != NULL &&
             set_contains_raw(b, a->members[i]->value, a->members[i]->len, a->members[i]->hash) != SET_TRUE) {
@@ -504,6 +587,9 @@ char **set_to_array(const Set *set, uint64_t *size) {
         return NULL;
     }
 
+    /*
+     * Порядок результата соответствует порядку бакетов, а не порядку вставки.
+     */
     *size = (uint64_t)set->size;
     char **result = (char **)calloc(set->size + 1, sizeof(*result));
     if (result == NULL) {
@@ -516,6 +602,10 @@ char **set_to_array(const Set *set, uint64_t *size) {
             size_t len = set->members[i]->len;
             result[out_index] = (char *)calloc(len + 1, sizeof(*result[out_index]));
             if (result[out_index] == NULL) {
+                /*
+                 * При частичной ошибке освобождаем уже созданные копии, чтобы
+                 * вызывающий код не получил наполовину валидный массив.
+                 */
                 for (size_t j = 0; j < out_index; ++j) {
                     free(result[j]);
                 }
@@ -537,6 +627,11 @@ int set_cmp(const Set *a, const Set *b) {
         return SET_UNEQUAL;
     }
 
+    /*
+     * Если размеры различаются, большее множество может быть superset, но не
+     * обязательно. Поэтому при равных размерах дополнительно проверяем
+     * включение, чтобы отличить SET_EQUAL от SET_UNEQUAL.
+     */
     if (a->size < b->size) {
         return SET_RIGHT_GREATER;
     }

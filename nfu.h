@@ -18,6 +18,13 @@
  * была добавлена раньше остальных. Это удобно для тестов и отладки.
  */
 
+/*
+ * Коды возврата публичных операций.
+ *
+ * NFU_FALSE/NFU_TRUE используются для get/contains/remove/frequency.
+ * NFU_UPDATED/NFU_INSERTED/NFU_EVICTED описывают результат nfu_put().
+ * NFU_ERROR означает некорректные аргументы или ошибку внутреннего индекса.
+ */
 #define NFU_FALSE 0
 #define NFU_TRUE 1
 #define NFU_UPDATED 2
@@ -26,6 +33,7 @@
 #define NFU_ERROR -1
 
 typedef struct NFUData {
+    /* Учебная полезная нагрузка. Алгоритм использует NFUPage.index. */
     int number;
 } NFUData;
 
@@ -37,7 +45,7 @@ typedef struct NFUPage {
 typedef struct NFUEntry {
     NFUPage page;      /* Сама страница, сохраненная в cache. */
     size_t frequency;  /* Сколько раз страница была использована. */
-    uint64_t age;      /* Порядковый номер вставки для tie-breaker при вытеснении. */
+    uint64_t age;      /* Порядковый номер вставки для tie-breaker. */
 } NFUEntry;
 
 typedef struct NFUCache {
@@ -49,7 +57,16 @@ typedef struct NFUCache {
     HashTable * page_index; /* index -> NFUEntry* */
 } NFUCache;
 
+/*
+ * Создает cache на capacity страниц.
+ * capacity == 0 считается ошибкой, потому что вытеснять и хранить нечего.
+ */
 NFUCache *nfu_create(size_t capacity);
+
+/*
+ * Освобождает массив entries, hash table и сам объект.
+ * NULL допустим и игнорируется.
+ */
 void nfu_destroy(NFUCache *cache);
 
 /*
@@ -77,11 +94,31 @@ int nfu_get(NFUCache *cache, int index, NFUPage *out_page);
 /* Проверка наличия не считается использованием и не меняет счетчик frequency. */
 int nfu_contains(const NFUCache *cache, int index);
 
+/*
+ * Удаляет страницу из плотного массива entries.
+ *
+ * Для сохранения O(1) последняя запись массива может быть перенесена на место
+ * удаленной. После такого переноса hash table обязательно получает новый
+ * указатель на переехавшую запись.
+ */
 int nfu_remove(NFUCache *cache, int index);
+
+/*
+ * Очищает cache без уничтожения объекта.
+ * capacity сохраняется, size и next_age сбрасываются в 0.
+ */
 void nfu_clear(NFUCache *cache);
 
+/* Текущее количество страниц. Для NULL возвращает 0. */
 size_t nfu_size(const NFUCache *cache);
+
+/* Максимальное количество страниц. Для NULL возвращает 0. */
 size_t nfu_capacity(const NFUCache *cache);
+
+/*
+ * Возвращает внутренний массив entries.
+ * Валидна только заполненная часть [0, nfu_size(cache)).
+ */
 const NFUEntry *nfu_entries(const NFUCache *cache);
 
 /*
@@ -90,6 +127,7 @@ const NFUEntry *nfu_entries(const NFUCache *cache);
  */
 int nfu_frequency(const NFUCache *cache, int index, size_t *out_frequency);
 
+/* Печатает страницы вместе с frequency и age. */
 void nfu_print_cache(const NFUCache *cache);
 
 #endif /* CACHE_ALGORITHMS_NFU_H */
